@@ -1,9 +1,9 @@
 <div align="center">
   <h1>LUMA</h1>
   <p>Native WebGPU Shader Compiler Written in Zig</p>
+  Luma is a native shader compiler written in Zig, designed to compile WGSL shaders into multiple graphics shader formats.
 </div>
 
-Luma is a native shader compiler written in Zig, designed to compile WGSL shaders into multiple graphics shader formats.
 
 ## Targets
 
