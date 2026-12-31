@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
     const verbose = current_args.getBool("verbose") orelse false;
 
     var compiler = luma.Compiler.init(init.gpa);
-    compiler.deinit();
+    defer compiler.deinit();
 
     const result = try compiler.compile(init.io, input, .{
         .target = std.meta.stringToEnum(luma.Target, target) orelse .spirv,
