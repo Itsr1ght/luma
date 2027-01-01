@@ -2,6 +2,10 @@ const std = @import("std");
 const options = @import("options.zig");
 const SourceManager = @import("../source/manager.zig").SourceManager;
 
+pub const LumaError = error{
+    NotImplemented,
+} || std.Io.Dir.ReadFileAllocError;
+
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
@@ -18,12 +22,12 @@ pub const Compiler = struct {
         self.sources.deinit();
     }
 
-    pub fn compile(self: *Self, io: std.Io, source: []const u8, config: options.CompileOptions) ![]u8 {
+    pub fn compile(self: *Self, io: std.Io, source: []const u8, config: options.CompileOptions) LumaError![]u8 {
         _ = config;
 
         const source_id = try self.sources.loadFromFile(io, source);
         _ = source_id;
 
-        return error.NotImplemented;
+        return LumaError.NotImplemented;
     }
 };
