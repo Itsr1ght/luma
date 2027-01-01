@@ -27,3 +27,9 @@ pub const Compiler = struct {
         return error.NotImplemented;
     }
 };
+
+test "Compiler Init" {
+    var compiler = Compiler.init(std.testing.allocator);
+    defer compiler.deinit();
+    return std.testing.expect(true);
+}

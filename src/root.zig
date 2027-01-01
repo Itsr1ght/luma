@@ -4,3 +4,7 @@ const Io = std.Io;
 pub const Compiler = @import("compiler/compiler.zig").Compiler;
 pub const CompileOptions = @import("compiler/options.zig").CompileOptions;
 pub const Target = @import("compiler/options.zig").Target;
+
+test {
+    std.testing.refAllDecls(@This());
+}
