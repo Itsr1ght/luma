@@ -26,8 +26,8 @@ pub fn render(
 
         const severity = switch (diagnostic.severity) {
             .err => "error",
-            .warning => "warning",
-            .note => "note",
+            .warn => "warn",
+            .info => "info",
         };
 
         std.debug.print(

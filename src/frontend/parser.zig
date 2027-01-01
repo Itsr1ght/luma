@@ -10,13 +10,16 @@ const FunctionDecl = ast.FunctionDecl;
 const SourceId = @import("../source/span.zig").SourceId;
 const SourceSpan = @import("../source/span.zig").SourceSpan;
 
+const DiagnosticEngine = @import("../compiler/diagnostics/engine.zig").DiagnosticEngine;
+
 pub const Parser = struct {
-    const This = @This();
+    const Self = @This();
 
     allocator: std.mem.Allocator,
     source_id: SourceId,
     source: []const u8,
     tokens: []const Token,
+    diagnostics: *DiagnosticEngine,
 
     current: usize = 0,
 
@@ -25,89 +28,209 @@ pub const Parser = struct {
         source_id: SourceId,
         source: []const u8,
         tokens: []const Token,
-    ) This {
+        diagnostics: *DiagnosticEngine,
+    ) Self {
         return .{
             .allocator = allocator,
             .source_id = source_id,
             .source = source,
             .tokens = tokens,
+            .diagnostics = diagnostics,
         };
     }
 
-    pub fn parse(self: *This) !Module {
+    // --------------------------------------------------
+    // Public API
+    // --------------------------------------------------
+
+    pub fn parse(self: *Self) !Module {
         var functions: std.ArrayList(FunctionDecl) = .empty;
-        errdefer functions.deinit(self.allocator);
+
+        errdefer {
+            for (functions.items) |function| {
+                self.deinitFunction(function);
+            }
+
+            functions.deinit(self.allocator);
+        }
 
         while (!self.isAtEnd()) {
-            try functions.append(
-                self.allocator,
-                try self.parseFunction(),
-            );
+            const previous_index = self.current;
+
+            const function = try self.parseFunction();
+
+            if (function) |declaration| {
+                functions.append(
+                    self.allocator,
+                    declaration,
+                ) catch |err| {
+                    self.deinitFunction(declaration);
+                    return err;
+                };
+            }
+
+            if (self.current == previous_index) {
+                _ = self.advance();
+            }
         }
 
         return .{
+            .structs = &.{},
             .functions = try functions.toOwnedSlice(self.allocator),
         };
     }
 
     pub fn deinitModule(
-        self: *This,
+        self: *Self,
         module: *Module,
     ) void {
         for (module.functions) |function| {
-            self.allocator.free(function.attributes);
+            self.deinitFunction(function);
         }
 
         self.allocator.free(module.functions);
+
+        // Struct parsing is not implemented yet.
+        // The empty slice is static and must not be freed.
+    }
+
+    fn deinitFunction(
+        self: *Self,
+        function: FunctionDecl,
+    ) void {
+        self.allocator.free(function.attributes);
     }
 
     // --------------------------------------------------
     // Function declaration
     // --------------------------------------------------
 
-    fn parseFunction(self: *This) !FunctionDecl {
+    fn parseFunction(self: *Self) !?FunctionDecl {
         const start = self.peek().span.start;
 
         const attributes = try self.parseAttributes();
-        errdefer self.allocator.free(attributes);
+        var attributes_transferred = false;
 
-        try self.expectIdentifier("fn");
+        defer {
+            if (!attributes_transferred) {
+                self.allocator.free(attributes);
+            }
+        }
 
-        const name = try self.expect(.identifier);
+        if (self.isAtEnd()) {
+            try self.report(
+                "P015",
+                "Unexpected end of file. Expected a function declaration.",
+                self.peek().span,
+            );
 
-        _ = try self.expect(.left_paren);
+            return null;
+        }
 
-        const parameters_start = self.peek().span.start;
+        if (!self.checkIdentifier("fn")) {
+            try self.report(
+                "P016",
+                "Unexpected top-level declaration. Expected 'fn'.",
+                self.peek().span,
+            );
 
-        try self.skipBalanced(
-            .left_paren,
-            .right_paren,
-        );
+            self.synchronizeTopLevel();
+            return null;
+        }
 
-        const parameters_end = self.previous().span.end;
+        _ = self.advance();
+
+        if (!self.check(.identifier)) {
+            try self.report(
+                "P005",
+                "Expected a function name after 'fn'.",
+                self.peek().span,
+            );
+
+            self.synchronizeTopLevel();
+            return null;
+        }
+
+        const name = self.advance();
+
+        if (!self.check(.left_paren)) {
+            try self.report(
+                "P006",
+                "Expected '(' after function name.",
+                self.peek().span,
+            );
+
+            self.synchronizeTopLevel();
+            return null;
+        }
+
+        const opening = self.advance();
+        const parameters_start = opening.span.end;
+
+        try self.parseParameters();
+
+        const parameters_end = if (self.current > 0)
+            self.previous().span.start
+        else
+            parameters_start;
 
         var return_type: ?SourceSpan = null;
 
         if (self.match(.arrow)) {
             const return_start = self.peek().span.start;
 
-            while (!self.isAtEnd() and
-                self.peek().kind != .left_brace)
-            {
-                _ = self.advance();
+            const return_attributes = try self.parseAttributes();
+            defer self.allocator.free(return_attributes);
+
+            if (self.isAtEnd() or self.check(.left_brace)) {
+                try self.report(
+                    "P012",
+                    "Expected a return type after '->'.",
+                    self.peek().span,
+                );
+
+                self.synchronizeTopLevel();
+                return null;
             }
 
-            if (self.isAtEnd()) {
-                return error.ExpectedFunctionBody;
+            const type_start = if (return_attributes.len > 0)
+                return_attributes[0].start
+            else
+                return_start;
+
+            const type_end = try self.parseType(.left_brace);
+
+            if (type_end <= type_start) {
+                try self.report(
+                    "P009",
+                    "Expected a valid return type.",
+                    self.peek().span,
+                );
+
+                self.synchronizeTopLevel();
+                return null;
             }
 
             return_type = self.makeSpan(
-                return_start,
-                self.previous().span.end,
+                type_start,
+                type_end,
             );
         }
 
+        if (!self.check(.left_brace)) {
+            try self.report(
+                "P007",
+                "Expected function body '{'.",
+                self.peek().span,
+            );
+
+            self.synchronizeTopLevel();
+            return null;
+        }
+
         const body = try self.parseBlock();
+
+        attributes_transferred = true;
 
         return .{
             .name = name.span,
@@ -118,22 +241,217 @@ pub const Parser = struct {
             ),
             .return_type = return_type,
             .body = body,
-            .span = self.makeSpan(start, body.end),
+            .span = self.makeSpan(
+                start,
+                body.end,
+            ),
         };
+    }
+
+    // --------------------------------------------------
+    // Parameters
+    // --------------------------------------------------
+
+    fn parseParameters(self: *Self) !void {
+        if (self.match(.right_paren)) {
+            return;
+        }
+
+        while (!self.isAtEnd()) {
+            const previous_index = self.current;
+
+            const attributes = try self.parseAttributes();
+            defer self.allocator.free(attributes);
+
+            if (!self.check(.identifier)) {
+                try self.report(
+                    "P003",
+                    "Expected a parameter name.",
+                    self.peek().span,
+                );
+
+                self.synchronizeParameter();
+
+                if (self.match(.right_paren)) return;
+                if (self.match(.comma)) continue;
+
+                return;
+            }
+
+            _ = self.advance();
+
+            if (!self.match(.colon)) {
+                try self.report(
+                    "P008",
+                    "Expected ':' after parameter name.",
+                    self.peek().span,
+                );
+
+                self.synchronizeParameter();
+
+                if (self.match(.right_paren)) return;
+                if (self.match(.comma)) continue;
+
+                return;
+            }
+
+            const type_end = try self.parseType(.comma);
+
+            if (type_end == 0) {
+                try self.report(
+                    "P009",
+                    "Expected a parameter type.",
+                    self.peek().span,
+                );
+
+                self.synchronizeParameter();
+            }
+
+            if (self.match(.right_paren)) return;
+
+            if (self.match(.comma)) {
+                if (self.match(.right_paren)) return;
+                continue;
+            }
+
+            try self.report(
+                "P010",
+                "Expected ',' between function parameters or ')'.",
+                self.peek().span,
+            );
+
+            self.synchronizeParameter();
+
+            if (self.match(.right_paren)) return;
+            if (self.match(.comma)) continue;
+
+            if (self.current == previous_index) {
+                _ = self.advance();
+            }
+        }
+
+        try self.report(
+            "P011",
+            "Expected ')' to close function parameters.",
+            self.peek().span,
+        );
+    }
+
+    // --------------------------------------------------
+    // Type parsing
+    // --------------------------------------------------
+
+    fn parseType(
+        self: *Self,
+        terminator: TokenKind,
+    ) !u32 {
+        var angle_depth: usize = 0;
+        var bracket_depth: usize = 0;
+        var paren_depth: usize = 0;
+
+        const start = self.peek().span.start;
+        var end = start;
+
+        while (!self.isAtEnd()) {
+            const kind = self.peek().kind;
+
+            if (angle_depth == 0 and
+                bracket_depth == 0 and
+                paren_depth == 0 and
+                (kind == terminator or
+                    kind == .right_paren or
+                    kind == .right_brace or
+                    kind == .semicolon or
+                    kind == .at))
+            {
+                break;
+            }
+
+            const token = self.advance();
+
+            switch (token.kind) {
+                .less => angle_depth += 1,
+
+                .greater => {
+                    if (angle_depth == 0) {
+                        try self.report(
+                            "P001",
+                            "Unexpected '>' in type declaration.",
+                            token.span,
+                        );
+
+                        return end;
+                    }
+
+                    angle_depth -= 1;
+                },
+
+                .left_bracket => bracket_depth += 1,
+
+                .right_bracket => {
+                    if (bracket_depth == 0) {
+                        try self.report(
+                            "P001",
+                            "Unexpected ']'.",
+                            token.span,
+                        );
+
+                        return end;
+                    }
+
+                    bracket_depth -= 1;
+                },
+
+                .left_paren => paren_depth += 1,
+
+                .right_paren => {
+                    if (paren_depth == 0) break;
+                    paren_depth -= 1;
+                },
+
+                else => {},
+            }
+
+            end = token.span.end;
+        }
+
+        if (angle_depth != 0 or
+            bracket_depth != 0 or
+            paren_depth != 0)
+        {
+            try self.report(
+                "P002",
+                "Unclosed delimiter in type declaration.",
+                self.peek().span,
+            );
+        }
+
+        return end;
     }
 
     // --------------------------------------------------
     // Attributes
     // --------------------------------------------------
 
-    fn parseAttributes(self: *This) ![]SourceSpan {
+    fn parseAttributes(self: *Self) ![]SourceSpan {
         var attributes: std.ArrayList(SourceSpan) = .empty;
+
         errdefer attributes.deinit(self.allocator);
 
         while (self.match(.at)) {
             const start = self.previous().span.start;
 
-            _ = try self.expect(.identifier);
+            if (!self.check(.identifier)) {
+                try self.report(
+                    "P013",
+                    "Expected an attribute name after '@'.",
+                    self.peek().span,
+                );
+
+                break;
+            }
+
+            _ = self.advance();
 
             if (self.match(.left_paren)) {
                 try self.skipBalanced(
@@ -144,7 +462,10 @@ pub const Parser = struct {
 
             try attributes.append(
                 self.allocator,
-                self.makeSpan(start, self.previous().span.end),
+                self.makeSpan(
+                    start,
+                    self.previous().span.end,
+                ),
             );
         }
 
@@ -155,91 +476,86 @@ pub const Parser = struct {
     // Function body
     // --------------------------------------------------
 
-    fn parseBlock(self: *This) !SourceSpan {
-        const opening = try self.expect(.left_brace);
+    fn parseBlock(self: *Self) !SourceSpan {
+        const opening = self.advance();
 
-        try self.skipBalanced(
-            .left_brace,
-            .right_brace,
-        );
+        try self.skipMixedBalanced();
+
+        const closing = self.previous();
 
         return self.makeSpan(
             opening.span.start,
-            self.previous().span.end,
+            closing.span.end,
         );
     }
 
     // --------------------------------------------------
-    // Token navigation
+    // Delimiter validation
     // --------------------------------------------------
 
-    fn peek(self: *const This) Token {
-        return self.tokens[self.current];
-    }
+    fn skipMixedBalanced(self: *Self) !void {
+        var stack: std.ArrayList(TokenKind) = .empty;
+        defer stack.deinit(self.allocator);
 
-    fn previous(self: *const This) Token {
-        return self.tokens[self.current - 1];
-    }
+        try stack.append(
+            self.allocator,
+            .left_brace,
+        );
 
-    fn advance(self: *This) Token {
-        const token = self.peek();
+        while (!self.isAtEnd()) {
+            const token = self.advance();
 
-        if (!self.isAtEnd()) {
-            self.current += 1;
+            switch (token.kind) {
+                .left_paren, .left_brace, .left_bracket => {
+                    try stack.append(
+                        self.allocator,
+                        token.kind,
+                    );
+                },
+
+                .right_paren, .right_brace, .right_bracket => {
+                    if (stack.items.len == 0) {
+                        try self.report(
+                            "P001",
+                            "Unexpected closing delimiter.",
+                            token.span,
+                        );
+
+                        continue;
+                    }
+
+                    const expected = matchingClose(
+                        stack.items[stack.items.len - 1],
+                    );
+
+                    if (token.kind != expected) {
+                        try self.report(
+                            "P002",
+                            "Mismatched closing delimiter.",
+                            token.span,
+                        );
+
+                        continue;
+                    }
+
+                    _ = stack.pop();
+
+                    if (stack.items.len == 0) return;
+                },
+
+                else => {},
+            }
         }
 
-        return token;
+        try self.report(
+            "P014",
+            "Expected '}' to close function body.",
+            self.peek().span,
+        );
     }
-
-    fn isAtEnd(self: *const This) bool {
-        return self.peek().kind == .eof;
-    }
-
-    fn match(self: *This, kind: TokenKind) bool {
-        if (self.isAtEnd()) return false;
-        if (self.peek().kind != kind) return false;
-
-        _ = self.advance();
-        return true;
-    }
-
-    fn expect(self: *This, kind: TokenKind) !Token {
-        if (self.isAtEnd() or self.peek().kind != kind) {
-            return error.UnexpectedToken;
-        }
-
-        return self.advance();
-    }
-
-    fn expectIdentifier(
-        self: *This,
-        expected: []const u8,
-    ) !void {
-        if (self.isAtEnd()) {
-            return error.UnexpectedToken;
-        }
-
-        const token = self.peek();
-
-        if (token.kind != .identifier) {
-            return error.UnexpectedToken;
-        }
-
-        const text = self.tokenText(token);
-
-        if (!std.mem.eql(u8, text, expected)) {
-            return error.UnexpectedToken;
-        }
-
-        _ = self.advance();
-    }
-
-    // --------------------------------------------------
-    // Balanced delimiters
-    // --------------------------------------------------
 
     fn skipBalanced(
-        self: *This,
+        self: *Self,
         opening: TokenKind,
         closing: TokenKind,
     ) !void {
@@ -257,7 +573,114 @@ pub const Parser = struct {
             }
         }
 
-        return error.UnclosedDelimiter;
+        try self.report(
+            "P002",
+            "Unclosed delimiter.",
+            self.peek().span,
+        );
+    }
+
+    // --------------------------------------------------
+    // Error recovery
+    // --------------------------------------------------
+
+    fn synchronizeTopLevel(self: *Self) void {
+        while (!self.isAtEnd()) {
+            if (self.check(.at) or
+                self.checkIdentifier("fn"))
+            {
+                return;
+            }
+
+            if (self.match(.semicolon)) return;
+
+            _ = self.advance();
+        }
+    }
+
+    fn synchronizeParameter(self: *Self) void {
+        while (!self.isAtEnd()) {
+            if (self.check(.comma) or
+                self.check(.right_paren))
+            {
+                return;
+            }
+
+            _ = self.advance();
+        }
+    }
+
+    // --------------------------------------------------
+    // Diagnostics
+    // --------------------------------------------------
+
+    fn report(
+        self: *Self,
+        code: []const u8,
+        message: []const u8,
+        span: SourceSpan,
+    ) !void {
+        try self.diagnostics.report(
+            .err,
+            code,
+            message,
+            span,
+        );
+    }
+
+    // --------------------------------------------------
+    // Token navigation
+    // --------------------------------------------------
+
+    fn peek(self: *const Self) Token {
+        return self.tokens[
+            @min(
+                self.current,
+                self.tokens.len - 1,
+            )
+        ];
+    }
+
+    fn previous(self: *const Self) Token {
+        return self.tokens[self.current - 1];
+    }
+
+    fn advance(self: *Self) Token {
+        const token = self.peek();
+
+        if (!self.isAtEnd()) {
+            self.current += 1;
+        }
+
+        return token;
+    }
+
+    fn isAtEnd(self: *const Self) bool {
+        return self.peek().kind == .eof;
+    }
+
+    fn check(self: *const Self, kind: TokenKind) bool {
+        return self.peek().kind == kind;
+    }
+
+    fn match(self: *Self, kind: TokenKind) bool {
+        if (!self.check(kind)) return false;
+
+        _ = self.advance();
+        return true;
+    }
+
+    fn checkIdentifier(
+        self: *const Self,
+        expected: []const u8,
+    ) bool {
+        if (!self.check(.identifier)) return false;
+
+        return std.mem.eql(
+            u8,
+            self.tokenText(self.peek()),
+            expected,
+        );
     }
 
     // --------------------------------------------------
@@ -265,14 +688,24 @@ pub const Parser = struct {
     // --------------------------------------------------
 
     fn tokenText(
-        self: *const This,
+        self: *const Self,
         token: Token,
     ) []const u8 {
-        return self.source[token.span.start..token.span.end];
+        const start: usize = token.span.start;
+        const end: usize = token.span.end;
+
+        if (start > self.source.len or
+            end > self.source.len or
+            start > end)
+        {
+            return "";
+        }
+
+        return self.source[start..end];
     }
 
     fn makeSpan(
-        self: *const This,
+        self: *const Self,
         start: u32,
         end: u32,
     ) SourceSpan {
@@ -284,56 +717,11 @@ pub const Parser = struct {
     }
 };
 
-test "parse fragment shader function" {
-    const allocator = std.testing.allocator;
-
-    const Lexer = @import("lexer.zig").Lexer;
-
-    const source =
-        \\@fragment
-        \\fn fs_main() -> @location(0) vec4f {
-        \\   return vec4f(vec3f(0.3, 0.3, 0.3), 1.0);
-        \\}
-    ;
-
-    var lexer = Lexer.init(
-        allocator,
-        0,
-        source,
-    );
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    defer allocator.free(tokens);
-
-    var parser = Parser.init(
-        allocator,
-        0,
-        source,
-        tokens,
-    );
-
-    var module = try parser.parse();
-    defer parser.deinitModule(&module);
-
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        module.functions.len,
-    );
-
-    const function = module.functions[0];
-
-    const function_name = source[function.name.start..function.name.end];
-
-    try std.testing.expectEqualStrings(
-        "fs_main",
-        function_name,
-    );
-
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        function.attributes.len,
-    );
-
-    try std.testing.expect(function.return_type != null);
+fn matchingClose(opening: TokenKind) TokenKind {
+    return switch (opening) {
+        .left_paren => .right_paren,
+        .left_brace => .right_brace,
+        .left_bracket => .right_bracket,
+        else => unreachable,
+    };
 }

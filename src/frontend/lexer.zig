@@ -2,8 +2,12 @@ const std = @import("std");
 
 const Token = @import("token.zig").Token;
 const TokenKind = @import("token.zig").TokenKind;
+
 const SourceId = @import("../source/span.zig").SourceId;
 const SourceSpan = @import("../source/span.zig").SourceSpan;
+
+const DiagnosticEngine = @import("../compiler/diagnostics/engine.zig").DiagnosticEngine;
+const Severity = @import("../compiler/diagnostics/diagnostic.zig").Severity;
 
 pub const Lexer = struct {
     const Self = @This();
@@ -15,15 +19,19 @@ pub const Lexer = struct {
     index: usize = 0,
     tokens: std.ArrayList(Token) = .empty,
 
+    diagnostics: *DiagnosticEngine,
+
     pub fn init(
         allocator: std.mem.Allocator,
         source_id: SourceId,
         source: []const u8,
+        diagnostics: *DiagnosticEngine,
     ) Self {
         return .{
             .allocator = allocator,
             .source_id = source_id,
             .source = source,
+            .diagnostics = diagnostics,
         };
     }
 
@@ -33,7 +41,7 @@ pub const Lexer = struct {
 
     pub fn tokenize(self: *Self) ![]Token {
         while (!self.isAtEnd()) {
-            self.skipWhitespace();
+            try self.skipWhitespace();
 
             if (self.isAtEnd()) break;
 
@@ -94,6 +102,7 @@ pub const Lexer = struct {
             '.' => .dot,
 
             '+' => if (self.match('=')) .plus_equal else .plus,
+
             '-' => if (self.match('>'))
                 .arrow
             else if (self.match('='))
@@ -130,26 +139,97 @@ pub const Lexer = struct {
             else => .invalid,
         };
 
+        if (kind == .invalid) {
+            try self.report(
+                "L001",
+                "Invalid character",
+                start,
+                self.index,
+            );
+        }
+
         try self.addToken(kind, start, self.index);
     }
 
     fn scanNumber(self: *Self, start: usize) !void {
+        var kind: TokenKind = .integer;
+
+        // Hexadecimal integer: 0x...
+        if (self.source[start] == '0' and
+            !self.isAtEnd() and
+            (self.peek() == 'x' or self.peek() == 'X'))
+        {
+            _ = self.advance();
+
+            const hex_start = self.index;
+
+            while (!self.isAtEnd() and isHexDigit(self.peek())) {
+                _ = self.advance();
+            }
+
+            if (self.index == hex_start) {
+                try self.report(
+                    "L002",
+                    "Expected hexadecimal digits after '0x'",
+                    start,
+                    self.index,
+                );
+
+                try self.addToken(.invalid, start, self.index);
+                return;
+            }
+
+            try self.addToken(.integer, start, self.index);
+            return;
+        }
+
         while (!self.isAtEnd() and isDigit(self.peek())) {
             _ = self.advance();
         }
 
-        var kind: TokenKind = .integer;
-
-        // Decimal fraction, e.g. 12.34
+        // Decimal fraction
         if (!self.isAtEnd() and self.peek() == '.' and
             self.index + 1 < self.source.len and
             isDigit(self.source[self.index + 1]))
         {
             kind = .float;
+
             _ = self.advance();
 
             while (!self.isAtEnd() and isDigit(self.peek())) {
                 _ = self.advance();
+            }
+        }
+
+        // Exponent: 1e10, 1.5e-2
+        if (!self.isAtEnd() and
+            (self.peek() == 'e' or self.peek() == 'E'))
+        {
+            kind = .float;
+            _ = self.advance();
+
+            if (!self.isAtEnd() and
+                (self.peek() == '+' or self.peek() == '-'))
+            {
+                _ = self.advance();
+            }
+
+            const exponent_start = self.index;
+
+            while (!self.isAtEnd() and isDigit(self.peek())) {
+                _ = self.advance();
+            }
+
+            if (self.index == exponent_start) {
+                try self.report(
+                    "L003",
+                    "Expected exponent digits",
+                    start,
+                    self.index,
+                );
+
+                try self.addToken(.invalid, start, self.index);
+                return;
             }
         }
 
@@ -163,10 +243,9 @@ pub const Lexer = struct {
             const c = self.advance();
 
             if (c == '\\') {
-                // Skip escaped character.
-                if (!self.isAtEnd()) {
-                    _ = self.advance();
-                }
+                if (self.isAtEnd()) break;
+
+                _ = self.advance();
                 continue;
             }
 
@@ -176,17 +255,26 @@ pub const Lexer = struct {
             }
         }
 
-        try self.addToken(
-            if (terminated) .string else .invalid,
-            start,
-            self.index,
-        );
+        if (!terminated) {
+            try self.report(
+                "L004",
+                "Unterminated string literal",
+                start,
+                self.index,
+            );
+
+            try self.addToken(.invalid, start, self.index);
+            return;
+        }
+
+        try self.addToken(.string, start, self.index);
     }
 
-    fn skipWhitespace(self: *Self) void {
+    fn skipWhitespace(self: *Self) !void {
         while (!self.isAtEnd()) {
             const c = self.peek();
 
+            // Whitespace
             if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
                 _ = self.advance();
                 continue;
@@ -197,22 +285,40 @@ pub const Lexer = struct {
                 while (!self.isAtEnd() and self.peek() != '\n') {
                     _ = self.advance();
                 }
+
                 continue;
             }
 
             // Block comment: /* ... */
             if (c == '/' and self.peekNext() == '*') {
+                const start = self.index;
+
                 _ = self.advance();
                 _ = self.advance();
+
+                var terminated = false;
 
                 while (!self.isAtEnd()) {
                     if (self.peek() == '*' and self.peekNext() == '/') {
                         _ = self.advance();
                         _ = self.advance();
+
+                        terminated = true;
                         break;
                     }
 
                     _ = self.advance();
+                }
+
+                if (!terminated) {
+                    try self.report(
+                        "L005",
+                        "Unterminated block comment",
+                        start,
+                        self.index,
+                    );
+
+                    return;
                 }
 
                 continue;
@@ -220,6 +326,25 @@ pub const Lexer = struct {
 
             break;
         }
+    }
+
+    fn report(
+        self: *Self,
+        code: []const u8,
+        message: []const u8,
+        start: usize,
+        end: usize,
+    ) !void {
+        try self.diagnostics.report(
+            .err,
+            code,
+            message,
+            SourceSpan{
+                .source_id = self.source_id,
+                .start = @intCast(start),
+                .end = @intCast(end),
+            },
+        );
     }
 
     fn addToken(
@@ -275,40 +400,28 @@ fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
 
-test "Init Lexer" {
-    const allocator = std.testing.allocator;
-
-    const source =
-        \\@fragment
-        \\fn fs_main() -> @location(0) vec4f {
-        \\   return vec4f(vec3f(0.3, 0.3, 0.3), 1.0);
-        \\}
-    ;
-
-    var lexer = Lexer.init(
-        allocator,
-        0,
-        source,
-    );
-    defer lexer.deinit();
-    return std.testing.expect(true);
+fn isHexDigit(c: u8) bool {
+    return isDigit(c) or
+        (c >= 'a' and c <= 'f') or
+        (c >= 'A' and c <= 'F');
 }
+
+// Tests
 
 test "tokenize WGSL fragment shader" {
     const allocator = std.testing.allocator;
 
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
+
     const source =
         \\@fragment
         \\fn fs_main() -> @location(0) vec4f {
-        \\   return vec4f(vec3f(0.3, 0.3, 0.3), 1.0);
+        \\    return vec4f(vec3f(0.3, 0.3, 0.3), 1.0);
         \\}
     ;
 
-    var lexer = Lexer.init(
-        allocator,
-        0,
-        source,
-    );
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
     defer lexer.deinit();
 
     const tokens = try lexer.tokenize();
@@ -316,32 +429,32 @@ test "tokenize WGSL fragment shader" {
 
     const expected = [_]TokenKind{
         .at,
-        .identifier, // fragment
-        .identifier, // fn
-        .identifier, // fs_main
+        .identifier,
+        .identifier,
+        .identifier,
         .left_paren,
         .right_paren,
         .arrow,
         .at,
-        .identifier, // location
+        .identifier,
         .left_paren,
-        .integer, // 0
+        .integer,
         .right_paren,
-        .identifier, // vec4f
+        .identifier,
         .left_brace,
-        .identifier, // return
-        .identifier, // vec4f
+        .identifier,
+        .identifier,
         .left_paren,
-        .identifier, // vec3f
+        .identifier,
         .left_paren,
-        .float, // 0.3
+        .float,
         .comma,
-        .float, // 0.3
+        .float,
         .comma,
-        .float, // 0.3
+        .float,
         .right_paren,
         .comma,
-        .float, // 1.0
+        .float,
         .right_paren,
         .semicolon,
         .right_brace,
@@ -351,48 +464,47 @@ test "tokenize WGSL fragment shader" {
     try std.testing.expectEqual(expected.len, tokens.len);
 
     for (expected, tokens) |expected_kind, actual_token| {
-        try std.testing.expectEqual(
-            expected_kind,
-            actual_token.kind,
-        );
+        try std.testing.expectEqual(expected_kind, actual_token.kind);
     }
+
+    try std.testing.expectEqual(@as(usize, 0), diagnostics.count());
 }
 
 test "token spans reference correct source text" {
     const allocator = std.testing.allocator;
 
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
+
     const source = "let value = 10.5;";
 
-    var lexer = Lexer.init(allocator, 0, source);
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
     defer lexer.deinit();
 
     const tokens = try lexer.tokenize();
     defer allocator.free(tokens);
 
-    try std.testing.expectEqual(
-        TokenKind.identifier,
-        tokens[0].kind,
-    );
+    try std.testing.expectEqual(TokenKind.identifier, tokens[0].kind);
 
     const token_text = source[tokens[1].span.start..tokens[1].span.end];
 
     try std.testing.expectEqualStrings("value", token_text);
 
-    try std.testing.expectEqual(
-        TokenKind.float,
-        tokens[3].kind,
-    );
+    try std.testing.expectEqual(TokenKind.float, tokens[3].kind);
 }
 
 test "skip whitespace and comments" {
     const allocator = std.testing.allocator;
+
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
 
     const source =
         \\// Line comment
         \\let /* block comment */ value = 10;
     ;
 
-    var lexer = Lexer.init(allocator, 0, source);
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
     defer lexer.deinit();
 
     const tokens = try lexer.tokenize();
@@ -410,9 +522,63 @@ test "skip whitespace and comments" {
     try std.testing.expectEqual(expected.len, tokens.len);
 
     for (expected, tokens) |expected_kind, actual_token| {
-        try std.testing.expectEqual(
-            expected_kind,
-            actual_token.kind,
-        );
+        try std.testing.expectEqual(expected_kind, actual_token.kind);
     }
+
+    try std.testing.expectEqual(@as(usize, 0), diagnostics.count());
+}
+
+test "report invalid character" {
+    const allocator = std.testing.allocator;
+
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
+
+    const source = "let value = $;";
+
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
+    defer lexer.deinit();
+
+    const tokens = try lexer.tokenize();
+    defer allocator.free(tokens);
+
+    try std.testing.expectEqual(TokenKind.invalid, tokens[3].kind);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.count());
+    try std.testing.expect(diagnostics.hasErrors());
+}
+
+test "report unterminated string" {
+    const allocator = std.testing.allocator;
+
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
+
+    const source = "let value = \"hello";
+
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
+    defer lexer.deinit();
+
+    const tokens = try lexer.tokenize();
+    defer allocator.free(tokens);
+
+    try std.testing.expectEqual(TokenKind.invalid, tokens[3].kind);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.count());
+}
+
+test "report unterminated block comment" {
+    const allocator = std.testing.allocator;
+
+    var diagnostics = DiagnosticEngine.init(allocator);
+    defer diagnostics.deinit();
+
+    const source = "let value = 10; /* comment";
+
+    var lexer = Lexer.init(allocator, 0, source, &diagnostics);
+    defer lexer.deinit();
+
+    const tokens = try lexer.tokenize();
+    defer allocator.free(tokens);
+
+    try std.testing.expectEqual(TokenKind.eof, tokens[tokens.len - 1].kind);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.count());
 }

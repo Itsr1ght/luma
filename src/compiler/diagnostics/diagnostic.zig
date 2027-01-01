@@ -3,7 +3,7 @@ const SourceSpan = @import("../../source/span.zig").SourceSpan;
 pub const Severity = enum {
     err,
     warn,
-    debug,
+    info,
 };
 
 pub const Diagnostics = struct {
