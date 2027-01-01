@@ -8,7 +8,7 @@ LUMA aims to provide a native WGSL compiler with SPIR-V and GLSL output backends
 
 - [x] Initialize Zig project structure.
 - [x] Set up build system.
-- [ ] Implement source management.
+- [x] Implement source management.
 - [ ] Implement diagnostic and error reporting.
 - [ ] Define compiler configuration and public API.
 
