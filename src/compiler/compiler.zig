@@ -3,10 +3,23 @@ const options = @import("options.zig");
 const SourceManager = @import("../source/manager.zig").SourceManager;
 const DiagnosticEngine = @import("diagnostics/engine.zig").DiagnosticEngine;
 const Lexer = @import("../frontend/lexer.zig").Lexer;
+const Parser = @import("../frontend/parser.zig").Parser;
 
 pub const LumaError = error{
     NotImplemented,
-} || std.Io.Dir.ReadFileAllocError;
+    // Source
+    SourceNotFound,
+    // Lexer
+    InvalidCharacter,
+    UnterminatedString,
+    UnterminatedComment,
+    // Parser
+    UnexpectedToken,
+    ExpectedFunctionBody,
+    UnclosedDelimiter,
+    // Compiler
+    CodeGenerationNotImplemented,
+} || std.Io.Dir.ReadFileAllocError || std.mem.Allocator.Error;
 
 pub const Compiler = struct {
     const Self = @This();
@@ -31,8 +44,20 @@ pub const Compiler = struct {
         _ = config;
 
         const source_id = try self.sources.loadFromFile(io, source);
-        var lexer = Lexer.init(self.allocator, source_id, self.sources.get(source_id));
+        var lexer = Lexer.init(self.allocator, source_id, self.sources.get(source_id).?.content);
         defer lexer.deinit();
+
+        const tokens = try lexer.tokenize();
+        defer self.allocator.free(tokens);
+
+        var parser = Parser.init(self.allocator, source_id, self.sources.get(source_id).?.content, tokens);
+
+        var module = try parser.parse();
+        defer parser.deinitModule(&module);
+
+        for (module.functions) |func| {
+            std.debug.print("{s}", .{parser.source[func.name.start..func.name.end]});
+        }
 
         return LumaError.NotImplemented;
     }
